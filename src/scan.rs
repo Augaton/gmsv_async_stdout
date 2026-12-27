@@ -64,15 +64,18 @@ pub fn engine_code() -> Option<&'static [u8]> {
 /// Executable code of the engine loaded in this process.
 #[cfg(windows)]
 pub fn engine_code() -> Option<&'static [u8]> {
-	use std::{ffi::c_char, slice};
+	use std::{
+		ffi::{c_char, c_void},
+		slice,
+	};
 
 	#[link(name = "kernel32")]
 	unsafe extern "system" {
-		fn GetModuleHandleA(name: *const c_char) -> *const u8;
+		fn GetModuleHandleA(name: *const c_char) -> *mut c_void;
 	}
 
 	unsafe {
-		let base = GetModuleHandleA(c"engine.dll".as_ptr());
+		let base = GetModuleHandleA(c"engine.dll".as_ptr()).cast::<u8>();
 		if base.is_null() {
 			return None;
 		}

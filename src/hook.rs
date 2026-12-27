@@ -140,7 +140,7 @@ mod tests {
 
 		for _ in 0..2 {
 			fs::remove_file(&path).ok();
-			let log = log::Log::open(&path).unwrap();
+			let log = log::Log::open(&path, false).unwrap();
 			let hook = unsafe { Hook::enable(engine_function).unwrap() };
 
 			(0..1000).for_each(|i| print(&CString::new(format!("{i}\n")).unwrap()));

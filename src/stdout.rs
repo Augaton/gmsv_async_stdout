@@ -1,12 +1,14 @@
-//! Forwards stdout from a background thread.
+//! Forwards the console from a background thread.
 //!
-//! The server also flushes stdout after every message, and has to wait for the terminal or the web
-//! console behind it. Writing to a pipe that we empty ourselves is much faster.
+//! The server also flushes the console after every message, and has to wait for the terminal or the
+//! web console behind it. Writing to a pipe that we empty ourselves is much faster.
 
 use std::{
-	fs::File,
+	fs::{self, File},
 	io::{self, PipeReader, PipeWriter, Read, Write},
-	os::fd::{AsFd, AsRawFd, OwnedFd},
+	os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd},
+	path::Path,
+	sync::atomic::{AtomicBool, Ordering},
 	thread::{self, JoinHandle},
 	time::Duration,
 };
@@ -19,53 +21,88 @@ const PIPE_SIZE: libc::c_int = 1024 * 1024;
 /// How long to wait for a non-blocking stdout that takes nothing more, before losing output.
 const MAX_STALL: Duration = Duration::from_secs(1);
 
-/// Dropping it forwards the remaining output, then restores stdout.
+/// Dropping it forwards the remaining output, then restores the console.
 pub struct Forwarder {
-	stdout: OwnedFd,
+	/// File descriptors that lead to our pipe, with what they were before
+	replaced: Vec<(RawFd, OwnedFd)>,
 	/// Closed to tell the thread to stop
 	stop: Option<PipeWriter>,
 	thread: Option<JoinHandle<()>>,
 }
 
-fn replace_stdout(fd: impl AsFd) -> io::Result<()> {
-	match unsafe { libc::dup2(fd.as_fd().as_raw_fd(), libc::STDOUT_FILENO) } {
+fn replace(fd: RawFd, new: impl AsFd) -> io::Result<()> {
+	match unsafe { libc::dup2(new.as_fd().as_raw_fd(), fd) } {
 		-1 => Err(io::Error::last_os_error()),
 		_ => Ok(()),
 	}
 }
 
+/// What the server writes its console to.
+///
+/// The public and dev branches do not use stdout, but open the terminal again as `/dev/tty`.
+fn console_fds() -> Vec<RawFd> {
+	let mut fds = vec![libc::STDOUT_FILENO];
+	// If stdout is redirected, they are two separate outputs, and `/dev/tty` is left alone
+	if unsafe { libc::tcgetsid(libc::STDOUT_FILENO) == libc::getsid(0) } {
+		let open = fs::read_dir("/proc/self/fd").into_iter().flatten().flatten();
+		fds.extend(
+			open.filter(|fd| fs::read_link(fd.path()).is_ok_and(|target| target == Path::new("/dev/tty")))
+				.filter_map(|fd| fd.file_name().to_str()?.parse::<RawFd>().ok()),
+		);
+	}
+	fds
+}
+
 impl Forwarder {
 	pub fn start() -> io::Result<Forwarder> {
-		let stdout = io::stdout().as_fd().try_clone_to_owned()?;
-		let out = File::from(stdout.try_clone()?);
+		let out = File::from(io::stdout().as_fd().try_clone_to_owned()?);
 		let (reader, writer) = io::pipe()?;
 		// Only an optimisation, the default size works too
 		unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, PIPE_SIZE) };
 
 		let (stopped, stop) = io::pipe()?;
-		let thread = thread::Builder::new()
-			.name("async_stdout".into())
-			.spawn(move || forward(reader, out, stopped))?;
-
 		// From here on, Drop cleans up
-		let forwarder = Forwarder {
-			stdout,
+		let mut forwarder = Forwarder {
+			replaced: Vec::new(),
 			stop: Some(stop),
-			thread: Some(thread),
+			thread: None,
 		};
-		replace_stdout(writer)?;
+		forwarder.thread = Some(
+			thread::Builder::new()
+				.name("async_stdout".into())
+				.spawn(move || forward(reader, out, stopped))?,
+		);
+
+		for fd in console_fds() {
+			// SAFETY: it is open, and the server keeps it open
+			let original = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+			replace(fd, &writer)?;
+			forwarder.replaced.push((fd, original));
+		}
 		Ok(forwarder)
 	}
 }
 
 impl Drop for Forwarder {
 	fn drop(&mut self) {
-		replace_stdout(&self.stdout).ok();
+		for (fd, original) in &self.replaced {
+			replace(*fd, original).ok();
+		}
 		self.stop.take();
 		if let Some(thread) = self.thread.take() {
 			thread.join().ok();
 		}
 	}
+}
+
+/// Whether the thread holds output that it has not written yet.
+static WRITING: AtomicBool = AtomicBool::new(false);
+
+/// Whether some output has not been forwarded yet. Can be called from a signal handler.
+pub fn is_pending() -> bool {
+	let mut unread: libc::c_int = 0;
+	unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::FIONREAD, &mut unread) };
+	unread > 0 || WRITING.load(Ordering::SeqCst)
 }
 
 /// Like `Write::write_all`, but also waits when `out` is non-blocking and full.
@@ -120,11 +157,14 @@ fn forward(mut pipe: PipeReader, mut out: impl Write + AsFd, stopped: PipeReader
 			return;
 		}
 
+		// Before the pipe is emptied, for `is_pending`
+		WRITING.store(true, Ordering::SeqCst);
 		match pipe.read(&mut buffer) {
 			Ok(0) => return,
 			// Keep emptying the pipe even if nobody reads our output any more, or the server would freeze
 			Ok(len) => {
 				write_all(&mut out, &buffer[..len], &mut stuck).ok();
+				WRITING.store(false, Ordering::SeqCst);
 				// A full buffer means that more is waiting
 				if len < buffer.len() && !stopping {
 					thread::sleep(BATCH_INTERVAL);
@@ -138,7 +178,8 @@ fn forward(mut pipe: PipeReader, mut out: impl Write + AsFd, stopped: PipeReader
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use std::time::Instant;
+	use crate::crash;
+	use std::{env, os::fd::FromRawFd, time::Instant};
 
 	#[test]
 	fn forwards_everything_then_stops() {
@@ -167,6 +208,79 @@ mod tests {
 		writer.write_all(&vec![b'x'; 1024 * 1024]).unwrap();
 		drop(writer);
 		thread.join().unwrap();
+	}
+
+	/// Plays the server in `console_of_a_terminal`: prints to stdout and `/dev/tty`, then crashes.
+	#[test]
+	fn server_in_a_terminal() {
+		if env::var_os("IN_A_TERMINAL").is_none() {
+			return;
+		}
+		let mut stdout = io::stdout().as_fd().try_clone_to_owned().map(File::from).unwrap();
+		let mut tty = File::options().read(true).write(true).open("/dev/tty").unwrap();
+		let is_terminal = |fd: RawFd| unsafe { libc::isatty(fd) == 1 };
+		let fds = [libc::STDOUT_FILENO, tty.as_raw_fd()];
+
+		let forwarder = Forwarder::start().unwrap();
+		assert!(!fds.iter().any(|fd| is_terminal(*fd)));
+		tty.write_all(b"<forwarded>").unwrap();
+		drop(forwarder);
+		assert!(fds.iter().all(|fd| is_terminal(*fd)));
+		stdout.write_all(b"<restored>").unwrap();
+
+		let _forwarder = Forwarder::start().unwrap();
+		let _handler = crash::Handler::install();
+		tty.write_all(b"<a>").unwrap();
+		// Once it has read this, the thread sleeps
+		let mut unread: libc::c_int = 1;
+		while unread > 0 {
+			unsafe { libc::ioctl(tty.as_raw_fd(), libc::FIONREAD, &mut unread) };
+		}
+		thread::sleep(BATCH_INTERVAL / 5);
+		for _ in 0..100 {
+			tty.write_all(b"<tty>").unwrap();
+			unsafe { libc::write(libc::STDOUT_FILENO, b"<out>".as_ptr().cast(), 5) };
+		}
+		std::process::abort();
+	}
+
+	#[test]
+	fn console_of_a_terminal() {
+		use std::{
+			os::unix::process::CommandExt,
+			process::{Command, Stdio},
+			ptr,
+		};
+
+		let (mut master, mut slave) = (0, 0);
+		let opened = unsafe { libc::openpty(&mut master, &mut slave, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()) };
+		assert_eq!(opened, 0);
+		let (mut master, slave) = unsafe { (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+
+		let mut server = Command::new(env::current_exe().unwrap());
+		server
+			.args(["--exact", "stdout::tests::server_in_a_terminal", "--nocapture"])
+			.env("IN_A_TERMINAL", "1")
+			.stdin(slave.try_clone().unwrap())
+			.stdout(slave)
+			.stderr(Stdio::inherit());
+		// SAFETY: these functions can be called after a fork
+		unsafe {
+			server.pre_exec(|| match libc::setsid() != -1 && libc::ioctl(0, libc::TIOCSCTTY, 0) != -1 {
+				true => Ok(()),
+				false => Err(io::Error::last_os_error()),
+			})
+		};
+		let mut child = server.spawn().unwrap();
+		drop(server); // closes our side of the terminal
+
+		// Reading fails once everyone has closed the terminal
+		let mut output = Vec::new();
+		master.read_to_end(&mut output).ok();
+		child.wait().unwrap();
+		let output = String::from_utf8_lossy(&output);
+		let expected = format!("<forwarded><restored><a>{}", "<tty><out>".repeat(100));
+		assert!(output.contains(&expected), "{output}");
 	}
 
 	fn non_blocking_pipe() -> (PipeReader, PipeWriter) {

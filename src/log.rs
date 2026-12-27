@@ -49,13 +49,14 @@ pub fn push(message: &[u8]) {
 pub struct Log(Option<JoinHandle<()>>);
 
 impl Log {
-	pub fn open(path: &Path) -> io::Result<Log> {
+	/// `timestamps` adds the time at the start of each line.
+	pub fn open(path: &Path, timestamps: bool) -> io::Result<Log> {
 		let file = File::options().append(true).create(true).open(path)?;
 		// Before the thread starts, as it stops when the queue is closed
 		lock_queue().open = true;
 		let thread = thread::Builder::new()
 			.name("async_stdout".into())
-			.spawn(move || write_messages(BufWriter::new(file)))
+			.spawn(move || write_messages(BufWriter::new(file), timestamps))
 			.inspect_err(|_| lock_queue().open = false)?;
 		Ok(Log(Some(thread)))
 	}
@@ -72,9 +73,9 @@ impl Drop for Log {
 }
 
 /// Runs until the queue is closed and empty. Write errors are ignored, as the engine does.
-fn write_messages(mut out: impl Write) {
-	write_text(&mut out, format!("====== gmsv_async_stdout {} ======\n", Local::now()).as_bytes()).ok();
-	out.flush().ok();
+fn write_messages(out: impl Write, timestamps: bool) {
+	let mut out = TextWriter { out, line_started: false };
+	out.write(format!("====== gmsv_async_stdout {} ======\n", Local::now()), "").ok();
 
 	let mut messages = Vec::new();
 	loop {
@@ -87,33 +88,63 @@ fn write_messages(mut out: impl Write) {
 		mem::swap(&mut queue.messages, &mut messages);
 		drop(queue);
 
-		write_text(&mut out, &messages).ok();
-		out.flush().ok();
+		// Shorter than the date and time of the engine, as the header already has the date
+		let prefix = if timestamps {
+			Local::now().format("[%H:%M:%S] ").to_string()
+		} else {
+			String::new()
+		};
+		out.write(&messages, &prefix).ok();
 		messages.clear();
 		thread::sleep(BATCH_INTERVAL);
 	}
 
-	write_text(
-		&mut out,
-		format!("====== gmsv_async_stdout closed {} ======\n", Local::now()).as_bytes(),
-	)
-	.ok();
-	out.flush().ok();
+	out.write(format!("====== gmsv_async_stdout closed {} ======\n", Local::now()), "")
+		.ok();
 }
 
-/// The engine opens the log in text mode, which means `\r\n` line endings on Windows.
-fn write_text(out: &mut impl Write, text: &[u8]) -> io::Result<()> {
-	if !cfg!(windows) {
-		return out.write_all(text);
-	}
-	for line in text.split_inclusive(|byte| *byte == b'\n') {
-		match line.strip_suffix(b"\n") {
-			Some(line) => {
-				out.write_all(line)?;
-				out.write_all(b"\r\n")?;
+struct TextWriter<W> {
+	out: W,
+	/// The last write did not end with a new line
+	line_started: bool,
+}
+
+impl<W: Write> TextWriter<W> {
+	/// Writes and flushes text, with `prefix` before each line that is not empty.
+	fn write(&mut self, text: impl AsRef<[u8]>, prefix: &str) -> io::Result<()> {
+		// The engine opens the log in text mode
+		let new_line: &[u8] = if cfg!(windows) { b"\r\n" } else { b"\n" };
+
+		for line in text.as_ref().split_inclusive(|byte| *byte == b'\n') {
+			let content = line.strip_suffix(b"\n");
+			let ended = content.is_some();
+			let content = content.unwrap_or(line);
+			if !self.line_started && !content.is_empty() {
+				self.out.write_all(prefix.as_bytes())?;
 			}
-			None => out.write_all(line)?,
+			self.out.write_all(content)?;
+			if ended {
+				self.out.write_all(new_line)?;
+			}
+			self.line_started = !ended;
 		}
+		self.out.flush()
 	}
-	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn timestamps_are_only_at_the_start_of_lines() {
+		let mut log = TextWriter {
+			out: Vec::new(),
+			line_started: false,
+		};
+		log.write("one\n\ntwo, in ", "[1] ").unwrap();
+		log.write("two parts\nthree\n", "[2] ").unwrap();
+		let written = String::from_utf8(log.out).unwrap().replace("\r\n", "\n");
+		assert_eq!(written, "[1] one\n\n[1] two, in two parts\n[2] three\n");
+	}
 }

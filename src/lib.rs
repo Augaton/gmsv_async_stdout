@@ -1,7 +1,10 @@
 //! Garry's Mod server module that moves console output out of the main thread.
 
+#[cfg(target_os = "linux")]
+mod crash;
 mod hook;
 mod log;
+mod lua;
 mod scan;
 #[cfg(target_os = "linux")]
 mod stdout;
@@ -28,6 +31,8 @@ struct Module {
 	_log: Option<log::Log>,
 	#[cfg(target_os = "linux")]
 	_stdout: Option<stdout::Forwarder>,
+	#[cfg(target_os = "linux")]
+	_crash: Option<crash::Handler>,
 }
 
 static MODULE: Mutex<Option<Module>> = Mutex::new(None);
@@ -44,7 +49,7 @@ fn log_path(args: &[String]) -> PathBuf {
 }
 
 /// Moves the writes to `console.log`, if the engine makes any.
-fn load_log(module: &mut Module) -> Result<String, Box<dyn Error>> {
+fn load_log(module: &mut Module, lua: *mut c_void) -> Result<String, Box<dyn Error>> {
 	let args: Vec<String> = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned()).collect();
 	// `-rpt` implies `-condebug`
 	if find_option(&args, "-condebug").or(find_option(&args, "-rpt")).is_none() {
@@ -54,7 +59,9 @@ fn load_log(module: &mut Module) -> Result<String, Box<dyn Error>> {
 	// Looked up first, so that nothing has changed if this engine is not supported
 	let target = hook::find_con_debug_log()?;
 	let path = log_path(&args);
-	module._log = Some(log::Log::open(&path).map_err(|err| format!("cannot open {}: {err}", path.display()))?);
+	// Only read here, as it is usually set in server.cfg
+	let timestamps = unsafe { lua::con_timestamp(lua) }.unwrap_or(false);
+	module._log = Some(log::Log::open(&path, timestamps).map_err(|err| format!("cannot open {}: {err}", path.display()))?);
 	module._hook = Some(unsafe { hook::Hook::enable(target)? });
 	Ok(format!("writing {} in the background", path.display()))
 }
@@ -62,6 +69,7 @@ fn load_log(module: &mut Module) -> Result<String, Box<dyn Error>> {
 #[cfg(target_os = "linux")]
 fn load_stdout(module: &mut Module) -> Result<String, Box<dyn Error>> {
 	module._stdout = Some(stdout::Forwarder::start()?);
+	module._crash = Some(crash::Handler::install());
 	Ok("writing stdout in the background".into())
 }
 
@@ -76,12 +84,12 @@ fn lock_module() -> MutexGuard<'static, Option<Module>> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C-unwind" fn gmod13_open(_lua: *mut c_void) -> c_int {
+pub extern "C-unwind" fn gmod13_open(lua: *mut c_void) -> c_int {
 	// If it is loaded twice, the old hook and log must be gone before we set up new ones
 	lock_module().take();
 
 	let mut module = Module::default();
-	report(load_log(&mut module));
+	report(load_log(&mut module, lua));
 	#[cfg(target_os = "linux")]
 	report(load_stdout(&mut module));
 	*lock_module() = Some(module);

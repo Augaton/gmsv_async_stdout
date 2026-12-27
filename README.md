@@ -11,7 +11,7 @@ Every time a message is printed, the server blocks the main thread until the mes
 | | Linux | Windows |
 |:---|:---:|:---:|
 | `console.log`, if the server is started with `-condebug` | ✔️ | ✔️ |
-| The console itself (stdout), whatever the startup options | ✔️ | ❌ |
+| The console itself, whatever the startup options | ✔️ | ❌ |
 
 Many server hosts use `-condebug` for their "Web Console" feature. Namely, TCAdmin is one server control panel that does this. Others (e.g. Pterodactyl) read the standard output instead.
 
@@ -19,9 +19,9 @@ Many server hosts use `-condebug` for their "Web Console" feature. Namely, TCAdm
 
 ## 😥 Drawbacks
 
-During a server crash, the console and `console.log` may be missing some of the messages printed just before the crash.
+If the server is killed (`kill -9`, or the "Kill" button of a control panel), the messages of the last 10 milliseconds or so may be missing. On Linux, they are still written when the server crashes. On Windows, a crash can also lose them.
 
-With `-condebug`, the timestamps of `con_timestamp 1` are not written to `console.log`.
+With `con_timestamp 1`, the lines of `console.log` start with a shorter `[15:29:40]`. The date is in the line that the module writes when it is loaded. The setting is read at that moment, so set it in `server.cfg`.
 
 ## ⚡ Benchmarks
 
@@ -33,10 +33,10 @@ CPU: AMD Ryzen 5 3600X, OS: Debian 13
 
 | Server | `-condebug` | Before | After | Result |
 |:---|:---:|:---:|:---:|:---:|
-| Linux 64-bit (x86-64 branch) | ✔️ | 0.362 seconds | 0.138 seconds | ⚡ -62% |
-| Linux 64-bit (x86-64 branch) | ❌ | 0.211 seconds | 0.131 seconds | ⚡ -38% |
-| Linux 32-bit (public branch) | ✔️ | 0.392 seconds | 0.241 seconds | ⚡ -39% |
-| Linux 32-bit (public branch) | ❌ | 0.222 seconds | 0.231 seconds | No gain |
+| Linux 64-bit (x86-64 branch) | ✔️ | 0.364 seconds | 0.142 seconds | ⚡ -61% |
+| Linux 64-bit (x86-64 branch) | ❌ | 0.216 seconds | 0.136 seconds | ⚡ -37% |
+| Linux 32-bit (public branch) | ✔️ | 0.389 seconds | 0.166 seconds | ⚡ -57% |
+| Linux 32-bit (public branch) | ❌ | 0.231 seconds | 0.161 seconds | ⚡ -30% |
 
 Windows has not been measured.
 
