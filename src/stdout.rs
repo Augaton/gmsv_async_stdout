@@ -247,7 +247,6 @@ mod tests {
 	#[test]
 	fn console_of_a_terminal() {
 		use std::{
-			os::unix::process::CommandExt,
 			process::{Command, Stdio},
 			ptr,
 		};
@@ -257,20 +256,16 @@ mod tests {
 		assert_eq!(opened, 0);
 		let (mut master, slave) = unsafe { (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
 
-		let mut server = Command::new(env::current_exe().unwrap());
+		// In a new session, whose terminal is its stdin
+		let mut server = Command::new("setsid");
 		server
+			.arg("--ctty")
+			.arg(env::current_exe().unwrap())
 			.args(["--exact", "stdout::tests::server_in_a_terminal", "--nocapture"])
 			.env("IN_A_TERMINAL", "1")
 			.stdin(slave.try_clone().unwrap())
 			.stdout(slave)
 			.stderr(Stdio::inherit());
-		// SAFETY: these functions can be called after a fork
-		unsafe {
-			server.pre_exec(|| match libc::setsid() != -1 && libc::ioctl(0, libc::TIOCSCTTY, 0) != -1 {
-				true => Ok(()),
-				false => Err(io::Error::last_os_error()),
-			})
-		};
 		let mut child = server.spawn().unwrap();
 		drop(server); // closes our side of the terminal
 
