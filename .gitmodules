@@ -1,3 +1,0 @@
-[submodule "sigscan-rs"]
-	path = sigscan-rs
-	url = https://github.com/williamvenner/sigscan-rs.git

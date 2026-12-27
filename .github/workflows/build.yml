@@ -2,74 +2,82 @@ name: build
 
 on:
   push:
-    tags:
-      - 'v*.*.*'
+    branches: [master]
+    tags: ['v*.*.*']
+  pull_request:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build_linux:
-    runs-on: ubuntu-latest
-    container: quay.io/pypa/manylinux2014_x86_64
+  build:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Built in an old distribution, so that the module loads on any server with glibc 2.28 or later
+          - target: i686-unknown-linux-gnu
+            os: ubuntu-latest
+            container: quay.io/pypa/manylinux_2_28_x86_64
+            library: libgmsv_async_stdout.so
+            module: gmsv_async_stdout_linux.dll
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            container: quay.io/pypa/manylinux_2_28_x86_64
+            library: libgmsv_async_stdout.so
+            module: gmsv_async_stdout_linux64.dll
+          - target: i686-pc-windows-msvc
+            os: windows-latest
+            library: gmsv_async_stdout.dll
+            module: gmsv_async_stdout_win32.dll
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            library: gmsv_async_stdout.dll
+            module: gmsv_async_stdout_win64.dll
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    defaults:
+      run:
+        shell: bash
     steps:
-    - uses: actions/checkout@v2
-      with:
-        submodules: true
-    - name: Install build dependencies
-      run: yum -y install glibc-devel.i686 libgcc.i686
-    - name: Install nightly toolchain
-      uses: actions-rs/toolchain@v1
-      with:
-        profile: minimal
-        toolchain: nightly
-        override: true
-    - name: Add targets
-      run: rustup target add x86_64-unknown-linux-gnu && rustup target add i686-unknown-linux-gnu
-    - name: Build 32-bit
-      run: cargo build --release --target i686-unknown-linux-gnu
-    - name: Build 64-bit
-      run: cargo build --release --target x86_64-unknown-linux-gnu
-    - name: Strip debug symbols
-      run: |
-        strip target/i686-unknown-linux-gnu/release/libgmsv_async_stdout.so
-        strip target/x86_64-unknown-linux-gnu/release/libgmsv_async_stdout.so
-    - name: Rename binaries
-      run: |
-        mv target/i686-unknown-linux-gnu/release/libgmsv_async_stdout.so target/i686-unknown-linux-gnu/release/gmsv_async_stdout_linux.dll
-        mv target/x86_64-unknown-linux-gnu/release/libgmsv_async_stdout.so target/x86_64-unknown-linux-gnu/release/gmsv_async_stdout_linux64.dll
-    - name: Release
-      uses: softprops/action-gh-release@v1
-      with:
-        files: |
-          target/i686-unknown-linux-gnu/release/gmsv_async_stdout_linux.dll
-          target/x86_64-unknown-linux-gnu/release/gmsv_async_stdout_linux64.dll
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/checkout@v7
+      - name: Install rustup
+        if: matrix.container
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install 32-bit libraries
+        if: matrix.target == 'i686-unknown-linux-gnu'
+        run: dnf -y --disablerepo='*' --enablerepo=baseos install glibc-devel.i686 libgcc.i686
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --target ${{ matrix.target }}
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
+      - run: cargo test --locked --target ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - run: mv target/${{ matrix.target }}/release/${{ matrix.library }} ${{ matrix.module }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.module }}
+          path: ${{ matrix.module }}
+          if-no-files-found: error
 
-  build_windows:
-    runs-on: windows-latest
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-    - uses: actions/checkout@v2
-      with:
-        submodules: true
-    - name: Install nightly toolchain
-      run: rustup toolchain install nightly
-    - name: Add targets
-      run: rustup target add x86_64-pc-windows-msvc && rustup target add i686-pc-windows-msvc
-    - name: Build 64-bit
-      run: cargo build --release --target x86_64-pc-windows-msvc
-    - name: Build 32-bit
-      run: cargo build --release --target i686-pc-windows-msvc
-    - name: Rename binaries
-      run: |
-        mv target/i686-pc-windows-msvc/release/gmsv_async_stdout.dll target/i686-pc-windows-msvc/release/gmsv_async_stdout_win32.dll
-        mv target/x86_64-pc-windows-msvc/release/gmsv_async_stdout.dll target/x86_64-pc-windows-msvc/release/gmsv_async_stdout_win64.dll
-    - name: Release
-      uses: softprops/action-gh-release@v1
-      with:
-        files: |
-          target/i686-pc-windows-msvc/release/gmsv_async_stdout_win32.dll
-          target/x86_64-pc-windows-msvc/release/gmsv_async_stdout_win64.dll
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: modules
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" modules/*.dll src/async_stdout.lua --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

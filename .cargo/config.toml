@@ -1,0 +1,3 @@
+# The server does not ship the Visual C++ runtime, so do not depend on it
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
