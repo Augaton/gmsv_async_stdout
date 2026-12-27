@@ -80,4 +80,4 @@ cargo build --release
 
 Rename the library found in `target/release/` as shown in step 1. For a 32-bit server, add `--target i686-unknown-linux-gnu` or `--target i686-pc-windows-msvc` (after `rustup target add`).
 
-The signatures used to find `Con_DebugLog` are in [src/hook.rs](src/hook.rs).
+The signatures used to find `Con_DebugLog` are in [src/hook.rs](src/hook.rs). Every week, [a workflow](.github/workflows/signatures.yml) checks that they still match the engine of the public, x86-64, network_test and dev branches.

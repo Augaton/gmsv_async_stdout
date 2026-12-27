@@ -1,15 +1,25 @@
 //! Finds a function in the engine from the bytes it starts with.
 
 /// Address of the only match of `signature`: hexadecimal bytes separated by spaces, `?` for any byte.
+/// It must have at least 8 bytes.
 ///
 /// Returns `None` if there are several matches, as we could not tell which one is right.
 pub fn find_unique(code: &[u8], signature: &str) -> Option<*const u8> {
 	let signature: Vec<Option<u8>> = signature.split(' ').map(|byte| u8::from_str_radix(byte, 16).ok()).collect();
+
+	// The server waits for us, so rule out most positions by comparing 8 bytes at once
+	let start = signature.first_chunk::<8>()?;
+	let mask = u64::from_ne_bytes(start.map(|byte| if byte.is_some() { 0xFF } else { 0 }));
+	let expected_start = u64::from_ne_bytes(start.map(Option::unwrap_or_default));
+
 	let mut matches = code.windows(signature.len()).filter(|window| {
 		window
-			.iter()
-			.zip(&signature)
-			.all(|(byte, expected)| expected.is_none_or(|expected| expected == *byte))
+			.first_chunk()
+			.is_some_and(|start| u64::from_ne_bytes(*start) & mask == expected_start)
+			&& window
+				.iter()
+				.zip(&signature)
+				.all(|(byte, expected)| expected.is_none_or(|expected| expected == *byte))
 	});
 
 	let found = matches.next()?.as_ptr();
@@ -79,21 +89,29 @@ pub fn engine_code() -> Option<&'static [u8]> {
 mod tests {
 	use super::*;
 
+	const SIGNATURE: &str = "55 8B ? E8 01 02 03 04 ? 05";
+	const MATCH: [u8; 10] = [0x55, 0x8B, 0xAA, 0xE8, 1, 2, 3, 4, 0xBB, 5];
+
 	#[test]
 	fn unique_match() {
 		// The partial match on the first 0x55 must not hide the real one
-		let code = [0x00, 0x55, 0x55, 0x8B, 0xAA, 0xE8, 0x00];
-		assert_eq!(find_unique(&code, "55 8B ? E8"), Some(&raw const code[2]));
+		let code = [&[0x00, 0x55][..], &MATCH, &[0x00]].concat();
+		assert_eq!(find_unique(&code, SIGNATURE), Some(&raw const code[2]));
 	}
 
 	#[test]
 	fn no_match() {
-		assert_eq!(find_unique(&[0x55, 0x8B], "55 8C"), None);
-		assert_eq!(find_unique(&[0x55], "55 8B"), None);
+		// One wrong byte, among the first 8 or after them
+		for wrong in [0, 3, 7, 9] {
+			let mut code = MATCH;
+			code[wrong] ^= 1;
+			assert_eq!(find_unique(&code, SIGNATURE), None);
+		}
+		assert_eq!(find_unique(&MATCH[..9], SIGNATURE), None);
 	}
 
 	#[test]
 	fn ambiguous_match() {
-		assert_eq!(find_unique(&[0x55, 0x01, 0x55, 0x02], "55 ?"), None);
+		assert_eq!(find_unique(&[MATCH, MATCH].concat(), SIGNATURE), None);
 	}
 }

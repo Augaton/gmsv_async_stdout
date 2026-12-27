@@ -1,0 +1,43 @@
+name: signatures
+
+# Fails when a Garry's Mod update changes the function that the module replaces.
+# The dev and network_test branches usually change before the public one.
+on:
+  schedule:
+    - cron: '23 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DEPOT_DOWNLOADER: https://github.com/SteamRE/DepotDownloader/releases/download/DepotDownloader_3.4.0/DepotDownloader-linux-x64.zip
+  DEPOT_DOWNLOADER_SHA256: a999dec66b4850fc961bd50366696d23c2d0fad7b18790e6a5647b2f19097a53
+
+jobs:
+  signatures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install DepotDownloader
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/depot.zip" "$DEPOT_DOWNLOADER"
+          echo "$DEPOT_DOWNLOADER_SHA256  $RUNNER_TEMP/depot.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/depot.zip" -d "$RUNNER_TEMP/depot"
+          chmod +x "$RUNNER_TEMP/depot/DepotDownloader"
+      - name: Download the engine of each branch
+        run: |
+          echo 'regex:^bin/(.+/)?engine(_srv)?\.(dll|so)$' > files.txt
+          for branch in public x86-64 network_test dev; do
+            # 4022 is the Windows server, 4023 the Linux one
+            "$RUNNER_TEMP/depot/DepotDownloader" -app 4020 -depot 4022 4023 -branch "$branch" \
+              -filelist files.txt -dir "engines/$branch"
+          done
+      - name: Check the signatures
+        run: |
+          engines=$(find engines -type f -path '*/bin/*')
+          echo "$engines"
+          # As many as in December 2026. With fewer, a file has moved and would not be checked.
+          test "$(wc -l <<< "$engines")" -ge 14
+          ENGINES=$(paste -sd: <<< "$engines") cargo test --locked signatures -- --include-ignored

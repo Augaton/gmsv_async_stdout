@@ -77,6 +77,9 @@ fn lock_module() -> MutexGuard<'static, Option<Module>> {
 
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn gmod13_open(_lua: *mut c_void) -> c_int {
+	// If it is loaded twice, the old hook and log must be gone before we set up new ones
+	lock_module().take();
+
 	let mut module = Module::default();
 	report(load_log(&mut module));
 	#[cfg(target_os = "linux")]
